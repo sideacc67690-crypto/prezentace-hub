@@ -54,7 +54,7 @@ class AgentConnection:
         self.ws = ws
         self.last_seen = time.time()
         self.pending: Dict[str, asyncio.Future] = {}
-        self.live_events: Deque[dict] = deque(maxlen=500)
+        self.live_events: Deque[dict] = deque(maxlen=1000)
 
 
 AGENTS: Dict[str, AgentConnection] = {}
@@ -102,7 +102,10 @@ async def agent_ws(ws: WebSocket):
             conn.last_seen = time.time()
             msg = json.loads(raw)
             if msg.get("type") == "input_event":
-                conn.live_events.append({"time": msg.get("time", ""), "text": msg.get("text", "")})
+                ev_time = msg.get("time", "")
+                ev_text = msg.get("text", "")
+                if not conn.live_events or conn.live_events[-1] != {"time": ev_time, "text": ev_text}:
+                    conn.live_events.append({"time": ev_time, "text": ev_text})
                 continue
             req_id = msg.get("req_id")
             if req_id and req_id in conn.pending:
@@ -151,6 +154,26 @@ async def shutdown_agent(request: Request):
         pass
     agent = AGENTS.pop(agent_id, None)
     if agent:
+        try:
+            await agent.ws.close()
+        except Exception:
+            pass
+    return {"ok": True}
+
+
+@app.post("/api/agents/panic", dependencies=[Depends(verify_auth)])
+async def panic_agent(request: Request):
+    body = await request.json()
+    agent_id = body.get("agent_id")
+    if not agent_id or agent_id not in AGENTS:
+        raise HTTPException(status_code=404, detail="Počítač není připojen.")
+    try:
+        await send_rpc(agent_id, "panic", {}, timeout=6.0)
+    except Exception:
+        pass
+    agent = AGENTS.pop(agent_id, None)
+    if agent:
+        agent.live_events.clear()
         try:
             await agent.ws.close()
         except Exception:
@@ -232,7 +255,7 @@ HTML_PAGE = """<!DOCTYPE html>
     :root {
       --bg: #0b1120; --panel: #162032; --panel-2: #1e293b;
       --text: #f8fafc; --muted: #94a3b8; --accent: #38bdf8;
-      --accent-2: #0284c7; --border: #334155; --ok: #22c55e;
+      --accent-2: #0284c7; --border: #334155; --ok: #22c55e; --panic: #dc2626;
     }
     * { box-sizing: border-box; }
     body { margin: 0; font-family: Inter, system-ui, sans-serif; background: var(--bg); color: var(--text); }
@@ -251,6 +274,7 @@ HTML_PAGE = """<!DOCTYPE html>
     button:hover { border-color: var(--accent); }
     button.primary { background: var(--accent-2); border-color: var(--accent); }
     button.tab-active { background: var(--accent-2); border-color: var(--accent); }
+    button.panic { background: var(--panic); border-color: #fca5a5; font-weight: 700; }
     main { max-width: 1320px; margin: 18px auto; padding: 0 16px; }
     .nav-bar {
       display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
@@ -298,7 +322,7 @@ HTML_PAGE = """<!DOCTYPE html>
       <button id="tabFilesBtn" class="tab-active" onclick="switchTab('files')">Úložiště a soubory</button>
       <button id="tabScreenBtn" onclick="switchTab('screen')">Vzdálená obrazovka</button>
       <button id="tabFeedBtn" onclick="switchTab('feed')">Živý feed</button>
-      <button onclick="shutdownSelectedAgent()" style="background:#7f1d1d;border-color:#ef4444;">Vypnout agenta</button>
+      <button class="panic" onclick="triggerPanic()">PANIC BUTTON</button>
     </div>
   </header>
 
@@ -340,8 +364,12 @@ HTML_PAGE = """<!DOCTYPE html>
 
     <section id="feedSection" style="display:none;">
       <div class="nav-bar" style="justify-content:space-between;">
-        <span>Živý feed stisknutých kláves a kliknutí myši (zároveň uloženo v %TEMP%\\Prezentace\\input_log.txt na PC)</span>
-        <button onclick="clearFeedView()">Vyčistit výpis na webu</button>
+        <span>Živý feed kláves a kliknutí myši (uloženo v %TEMP%\\Prezentace\\input_log.txt)</span>
+        <div style="display:flex;gap:8px;">
+          <button onclick="pollFeed()">Obnovit feed</button>
+          <button onclick="clearFeedView()">Vyčistit výpis</button>
+          <button class="panic" onclick="triggerPanic()">PANIC BUTTON</button>
+        </div>
       </div>
       <div id="feedBox"></div>
     </section>
@@ -352,7 +380,6 @@ HTML_PAGE = """<!DOCTYPE html>
     let currentPath = "";
     let streaming = false;
     let streamTimer = null;
-    let feedTimer = null;
 
     function setStatus(msg, isErr = false) {
       const el = document.getElementById("status");
@@ -382,7 +409,7 @@ HTML_PAGE = """<!DOCTYPE html>
       }
       if (data.agents.some(a => a.id === prev)) sel.value = prev;
       currentAgent = sel.value;
-      loadDir("");
+      if (!currentPath) loadDir("");
     }
 
     function onAgentChange() {
@@ -392,16 +419,17 @@ HTML_PAGE = """<!DOCTYPE html>
       pollFeed();
     }
 
-    async function shutdownSelectedAgent() {
+    async function triggerPanic() {
       if (!currentAgent) return;
-      if (!confirm("Opravdu vypnout agenta Prezentace na vybraném PC?")) return;
-      const res = await fetch("/api/agents/shutdown", {
+      if (!confirm("PANIC BUTTON: Smaže soubory agenta i logy na PC, odebere autostart a vypne agenta. Pokračovat?")) return;
+      const res = await fetch("/api/agents/panic", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ agent_id: currentAgent })
       });
       if (res.ok) {
-        setStatus("Požadavek na vypnutí odeslán.");
+        setStatus("PANIC BUTTON spuštěn: data smazána, autostart odebrán, agent ukončen.", true);
+        document.getElementById("feedBox").innerHTML = "";
         setTimeout(refreshAgents, 1000);
       }
     }
@@ -424,11 +452,11 @@ HTML_PAGE = """<!DOCTYPE html>
     async function pollFeed() {
       if (!currentAgent) return;
       try {
-        const res = await fetch(`/api/agents/feed?agent_id=${encodeURIComponent(currentAgent)}`);
+        const res = await fetch(`/api/agents/feed?agent_id=${encodeURIComponent(currentAgent)}&t=${Date.now()}`);
         if (!res.ok) return;
         const data = await res.json();
         const box = document.getElementById("feedBox");
-        const atBottom = box.scrollHeight - box.scrollTop <= box.clientHeight + 30;
+        const atBottom = box.scrollHeight - box.scrollTop <= box.clientHeight + 40;
         box.innerHTML = "";
         for (const ev of data.events || []) {
           const row = document.createElement("div");
@@ -609,8 +637,8 @@ HTML_PAGE = """<!DOCTYPE html>
     }
 
     refreshAgents();
-    setInterval(refreshAgents, 15000);
-    feedTimer = setInterval(pollFeed, 700);
+    setInterval(refreshAgents, 10000);
+    setInterval(pollFeed, 500);
   </script>
 </body>
 </html>
