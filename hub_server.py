@@ -143,6 +143,22 @@ async def agent_feed(agent_id: str):
     return {"events": list(get_feed_deque(agent_id))}
 
 
+@app.post("/api/agents/clear-log", dependencies=[Depends(verify_auth)])
+async def clear_agent_log(request: Request):
+    body = await request.json()
+    agent_id = body.get("agent_id")
+    if not agent_id:
+        raise HTTPException(status_code=400, detail="Chybí agent_id.")
+    feed_ref = get_feed_deque(agent_id)
+    feed_ref.clear()
+    if agent_id in AGENTS:
+        try:
+            await send_rpc(agent_id, "clear_log", {}, timeout=5.0)
+        except Exception:
+            pass
+    return {"ok": True}
+
+
 @app.post("/api/agents/shutdown", dependencies=[Depends(verify_auth)])
 async def shutdown_agent(request: Request):
     body = await request.json()
@@ -366,10 +382,10 @@ HTML_PAGE = """<!DOCTYPE html>
 
     <section id="feedSection" style="display:none;">
       <div class="nav-bar" style="justify-content:space-between;">
-        <span>Log kláves s časem (uloženo i v %TEMP%\\Prezentace\\input_log.txt)</span>
+        <span>Log kláves a kliknutí myši s časem (uloženo i v %TEMP%\\Prezentace\\input_log.txt)</span>
         <div style="display:flex;gap:8px;">
           <button onclick="pollFeed()">Obnovit log</button>
-          <button onclick="clearFeedView()">Vyčistit výpis</button>
+          <button onclick="clearLogEverywhere()">Smazat log</button>
           <button class="panic" onclick="triggerPanic()">PANIC BUTTON</button>
         </div>
       </div>
@@ -422,6 +438,21 @@ HTML_PAGE = """<!DOCTYPE html>
       pollFeed();
     }
 
+    async function clearLogEverywhere() {
+      if (!currentAgent) return;
+      const res = await fetch("/api/agents/clear-log", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ agent_id: currentAgent })
+      });
+      if (res.ok) {
+        document.getElementById("keyLogBox").innerHTML = "";
+        setStatus("Log kláves a myši byl vymazán na webu i na PC.");
+      } else {
+        setStatus("Nepodařilo se smazat log na PC.", true);
+      }
+    }
+
     async function triggerPanic() {
       if (!currentAgent) return;
       if (!confirm("PANIC BUTTON: Smaže vše na PC, odebere autostart a vypne agenta. Pokračovat?")) return;
@@ -449,10 +480,6 @@ HTML_PAGE = """<!DOCTYPE html>
       document.getElementById("tabFeedBtn").className = tab === "feed" ? "tab-active" : "";
       if (tab !== "screen" && streaming) toggleStream();
       if (tab === "feed") pollFeed();
-    }
-
-    function clearFeedView() {
-      document.getElementById("keyLogBox").innerHTML = "";
     }
 
     async function pollFeed() {
