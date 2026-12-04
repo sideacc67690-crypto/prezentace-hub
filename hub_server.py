@@ -47,17 +47,24 @@ def verify_auth(request: Request) -> str:
 
 
 class AgentConnection:
-    def __init__(self, agent_id: str, hostname: str, os_info: str, ws: WebSocket):
+    def __init__(self, agent_id: str, hostname: str, os_info: str, ws: WebSocket, feed_ref: Deque[dict]):
         self.agent_id = agent_id
         self.hostname = hostname
         self.os_info = os_info
         self.ws = ws
         self.last_seen = time.time()
         self.pending: Dict[str, asyncio.Future] = {}
-        self.live_events: Deque[dict] = deque(maxlen=1000)
+        self.live_events: Deque[dict] = feed_ref
 
 
 AGENTS: Dict[str, AgentConnection] = {}
+PERSISTENT_FEEDS: Dict[str, Deque[dict]] = {}
+
+
+def get_feed_deque(agent_id: str) -> Deque[dict]:
+    if agent_id not in PERSISTENT_FEEDS:
+        PERSISTENT_FEEDS[agent_id] = deque(maxlen=1500)
+    return PERSISTENT_FEEDS[agent_id]
 
 
 async def send_rpc(agent_id: str, action: str, payload: dict, timeout: float = 45.0) -> dict:
@@ -90,10 +97,8 @@ async def agent_ws(ws: WebSocket):
     hostname = ws.query_params.get("host") or "Neznámé-PC"
     os_info = ws.query_params.get("os") or "Windows"
 
-    existing = AGENTS.get(agent_id)
-    conn = AgentConnection(agent_id, hostname, os_info, ws)
-    if existing:
-        conn.live_events.extend(existing.live_events)
+    feed_ref = get_feed_deque(agent_id)
+    conn = AgentConnection(agent_id, hostname, os_info, ws, feed_ref)
     AGENTS[agent_id] = conn
 
     try:
@@ -104,8 +109,9 @@ async def agent_ws(ws: WebSocket):
             if msg.get("type") == "input_event":
                 ev_time = msg.get("time", "")
                 ev_text = msg.get("text", "")
-                if not conn.live_events or conn.live_events[-1] != {"time": ev_time, "text": ev_text}:
-                    conn.live_events.append({"time": ev_time, "text": ev_text})
+                entry = {"time": ev_time, "text": ev_text}
+                if not feed_ref or feed_ref[-1] != entry:
+                    feed_ref.append(entry)
                 continue
             req_id = msg.get("req_id")
             if req_id and req_id in conn.pending:
@@ -136,10 +142,7 @@ async def list_agents():
 
 @app.get("/api/agents/feed", dependencies=[Depends(verify_auth)])
 async def agent_feed(agent_id: str):
-    agent = AGENTS.get(agent_id)
-    if not agent:
-        return {"events": []}
-    return {"events": list(agent.live_events)}
+    return {"events": list(get_feed_deque(agent_id))}
 
 
 @app.post("/api/agents/shutdown", dependencies=[Depends(verify_auth)])
@@ -165,19 +168,20 @@ async def shutdown_agent(request: Request):
 async def panic_agent(request: Request):
     body = await request.json()
     agent_id = body.get("agent_id")
-    if not agent_id or agent_id not in AGENTS:
-        raise HTTPException(status_code=404, detail="Počítač není připojen.")
-    try:
-        await send_rpc(agent_id, "panic", {}, timeout=6.0)
-    except Exception:
-        pass
-    agent = AGENTS.pop(agent_id, None)
-    if agent:
-        agent.live_events.clear()
+    if not agent_id:
+        raise HTTPException(status_code=400, detail="Chybí agent_id.")
+    if agent_id in AGENTS:
         try:
-            await agent.ws.close()
+            await send_rpc(agent_id, "panic", {}, timeout=6.0)
         except Exception:
             pass
+        agent = AGENTS.pop(agent_id, None)
+        if agent:
+            try:
+                await agent.ws.close()
+            except Exception:
+                pass
+    PERSISTENT_FEEDS.pop(agent_id, None)
     return {"ok": True}
 
 
@@ -422,10 +426,11 @@ HTML_PAGE = """<!DOCTYPE html>
     async function triggerPanic() {
       if (!currentAgent) return;
       if (!confirm("PANIC BUTTON: Smaže soubory agenta i logy na PC, odebere autostart a vypne agenta. Pokračovat?")) return;
+      const targetId = currentAgent;
       const res = await fetch("/api/agents/panic", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ agent_id: currentAgent })
+        body: JSON.stringify({ agent_id: targetId })
       });
       if (res.ok) {
         setStatus("PANIC BUTTON spuštěn: data smazána, autostart odebrán, agent ukončen.", true);
