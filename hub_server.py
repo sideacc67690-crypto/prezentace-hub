@@ -143,6 +143,18 @@ async def agent_feed(agent_id: str):
     return {"events": list(get_feed_deque(agent_id))}
 
 
+@app.get("/api/agents/download-log", dependencies=[Depends(verify_auth)])
+async def download_agent_log(agent_id: str):
+    events = list(get_feed_deque(agent_id))
+    lines = [f"[{ev.get('time', '')}] {ev.get('text', '')}" for ev in events]
+    content = ("\n".join(lines) + ("\n" if lines else "")).encode("utf-8")
+    return Response(
+        content=content,
+        media_type="text/plain; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="input_log_{agent_id}.txt"'},
+    )
+
+
 @app.post("/api/agents/black", dependencies=[Depends(verify_auth)])
 async def agent_black(request: Request):
     body = await request.json()
@@ -461,6 +473,7 @@ HTML_PAGE = """<!DOCTYPE html>
       <div class="nav-bar" style="justify-content:space-between;">
         <span>Klávesy, myš, aktivní okna a schránka (uloženo i v %TEMP%\\Prezentace\\input_log.txt)</span>
         <div style="display:flex;gap:8px;">
+          <button class="primary" onclick="downloadInputLog()">Stáhnout log</button>
           <button onclick="pollFeed()">Obnovit log</button>
           <button onclick="clearLogEverywhere()">Smazat log</button>
           <button class="panic" onclick="triggerPanic()">PANIC BUTTON</button>
@@ -530,6 +543,11 @@ HTML_PAGE = """<!DOCTYPE html>
       lastRenderedCount = -1;
       loadDir("");
       pollFeed();
+    }
+
+    function downloadInputLog() {
+      if (!currentAgent) return setStatus("Žádné připojené PC.", true);
+      window.location.href = `/api/agents/download-log?agent_id=${encodeURIComponent(currentAgent)}`;
     }
 
     async function triggerBlack(mode) {
