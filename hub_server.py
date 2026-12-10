@@ -254,7 +254,7 @@ async def panic_agent(request: Request):
 
 @app.get("/api/files/list", dependencies=[Depends(verify_auth)])
 async def proxy_list(agent_id: str, path: str = ""):
-    return await send_rpc(agent_id, "list", {"path": path})
+    return await send_rpc(agent_id, "list", {"path": path}, timeout=60.0)
 
 
 @app.get("/api/files/download", dependencies=[Depends(verify_auth)])
@@ -300,7 +300,7 @@ async def proxy_upload(agent_id: str = Form(...), parent: str = Form(...), files
 
 @app.get("/api/screen/frame", dependencies=[Depends(verify_auth)])
 async def proxy_screen_frame(agent_id: str, quality: int = 55, scale: float = 0.7):
-    data = await send_rpc(agent_id, "screen_frame", {"quality": quality, "scale": scale}, timeout=20.0)
+    data = await send_rpc(agent_id, "screen_frame", {"quality": quality, "scale": scale}, timeout=25.0)
     img_bytes = base64.b64decode(data["b64"])
     return Response(
         content=img_bytes,
@@ -831,7 +831,7 @@ HTML_PAGE = """<!DOCTYPE html>
       if (!streaming || !currentAgent) return;
       await fetchFrameOnce();
       if (streaming) {
-        streamTimer = setTimeout(streamLoop, 180);
+        streamTimer = setTimeout(streamLoop, 350);
       }
     }
 
@@ -926,7 +926,7 @@ HTML_PAGE = """<!DOCTYPE html>
 
     refreshAgents();
     setInterval(refreshAgents, 5000);
-    setInterval(pollFeed, 250);
+    setInterval(pollFeed, 1000);
   </script>
 </body>
 </html>
