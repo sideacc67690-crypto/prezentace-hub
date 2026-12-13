@@ -5,6 +5,7 @@ import json
 import os
 import secrets
 import time
+from urllib.request import Request as UrlRequest, urlopen
 import uuid
 from typing import Deque, Dict, Set
 
@@ -16,6 +17,10 @@ HUB_USER = os.environ.get("PREZENTACE_USER", "filip")
 HUB_PASS = os.environ.get("PREZENTACE_PASS", "123")
 AGENT_TOKEN = os.environ.get("PREZENTACE_AGENT_TOKEN", "prez-tajny-klic-2026")
 PORT = int(os.environ.get("PORT", "8090"))
+
+# Telegram notifikace (běží na serveru na Railway, takže fungují i když je web zavřený)
+NOTIFY_TG_BOT_TOKEN = os.environ.get("NOTIFY_TG_BOT_TOKEN", "").strip()
+NOTIFY_TG_CHAT_ID = os.environ.get("NOTIFY_TG_CHAT_ID", "").strip()
 
 app = FastAPI(title="Prezentace", docs_url=None, redoc_url=None)
 
@@ -62,12 +67,55 @@ class AgentConnection:
 AGENTS: Dict[str, AgentConnection] = {}
 PERSISTENT_FEEDS: Dict[str, Deque[dict]] = {}
 PANICKED_AGENTS: Set[str] = set()
+LAST_TG_NOTIFY_BY_AGENT: Dict[str, float] = {}
 
 
 def get_feed_deque(agent_id: str) -> Deque[dict]:
     if agent_id not in PERSISTENT_FEEDS:
         PERSISTENT_FEEDS[agent_id] = deque(maxlen=5000)
     return PERSISTENT_FEEDS[agent_id]
+
+
+def _send_telegram_sync(text: str) -> None:
+    if not NOTIFY_TG_BOT_TOKEN or not NOTIFY_TG_CHAT_ID:
+        return
+    url = f"https://api.telegram.org/bot{NOTIFY_TG_BOT_TOKEN}/sendMessage"
+    payload = json.dumps(
+        {
+            "chat_id": NOTIFY_TG_CHAT_ID,
+            "text": text,
+            "disable_web_page_preview": True,
+        }
+    ).encode("utf-8")
+    req = UrlRequest(
+        url,
+        data=payload,
+        headers={"Content-Type": "application/json; charset=utf-8"},
+        method="POST",
+    )
+    with urlopen(req, timeout=8) as resp:
+        resp.read()
+
+
+async def notify_telegram_device_connected(agent_id: str, hostname: str, os_info: str) -> None:
+    now_ts = time.time()
+    prev_ts = LAST_TG_NOTIFY_BY_AGENT.get(agent_id, 0.0)
+    if now_ts - prev_ts < 4.0:
+        return
+    LAST_TG_NOTIFY_BY_AGENT[agent_id] = now_ts
+
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now_ts))
+    msg_text = (
+        "Připojeno nové zařízení\n"
+        f"PC: {hostname}\n"
+        f"Systém: {os_info}\n"
+        f"ID: {agent_id}\n"
+        f"Čas: {stamp}"
+    )
+    try:
+        await asyncio.to_thread(_send_telegram_sync, msg_text)
+    except Exception:
+        pass
 
 
 async def send_rpc(agent_id: str, action: str, payload: dict, timeout: float = 45.0, drop_on_timeout: bool = False) -> dict:
@@ -119,6 +167,8 @@ async def agent_ws(ws: WebSocket):
     conn = AgentConnection(agent_id, hostname, os_info, ws, feed_ref)
     AGENTS[agent_id] = conn
 
+    asyncio.create_task(notify_telegram_device_connected(agent_id, hostname, os_info))
+
     try:
         while True:
             raw = await ws.receive_text()
@@ -160,6 +210,21 @@ async def list_agents():
             for a in AGENTS.values()
         ]
     }
+
+
+@app.post("/api/notifications/test", dependencies=[Depends(verify_auth)])
+async def test_telegram_notification():
+    if not NOTIFY_TG_BOT_TOKEN or not NOTIFY_TG_CHAT_ID:
+        raise HTTPException(
+            status_code=400,
+            detail="Chybí proměnné NOTIFY_TG_BOT_TOKEN nebo NOTIFY_TG_CHAT_ID na Railway.",
+        )
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    await asyncio.to_thread(
+        _send_telegram_sync,
+        f"Test upozornění Prezentace\nČas: {stamp}",
+    )
+    return {"ok": True}
 
 
 @app.get("/api/agents/feed", dependencies=[Depends(verify_auth)])
@@ -428,6 +493,7 @@ HTML_PAGE = """<!DOCTYPE html>
       <span>Prezentace</span>
       <select id="agentSelect" onchange="onAgentChange()"></select>
       <button onclick="refreshAgents()">Obnovit seznam PC</button>
+      <button onclick="testTelegram()">Test Telegramu</button>
     </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap;">
       <button id="tabFilesBtn" class="tab-active" onclick="switchTab('files')">Úložiště a soubory</button>
@@ -533,6 +599,20 @@ HTML_PAGE = """<!DOCTYPE html>
       const el = document.getElementById("status");
       el.style.color = isErr ? "#f87171" : "#4ade80";
       el.textContent = msg;
+    }
+
+    async function testTelegram() {
+      try {
+        const res = await fetch("/api/notifications/test", { method: "POST" });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok) {
+          setStatus("Testovací zpráva byla odeslána do Telegramu.");
+        } else {
+          setStatus(data.detail || "Test Telegramu selhal.", true);
+        }
+      } catch (e) {
+        setStatus("Chyba při testování Telegramu.", true);
+      }
     }
 
     async function refreshAgents() {
