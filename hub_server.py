@@ -153,7 +153,7 @@ async def ws_keepalive_loop() -> None:
         for agent_id, conn in list(AGENTS.items()):
             try:
                 async with conn.send_lock:
-                    await asyncio.wait_for(conn.ws.send_text('{"type":"ping"}'), timeout=5.0)
+                    await asyncio.wait_for(conn.ws.send_text('{"type":"ping"}'), timeout=6.0)
             except Exception:
                 if AGENTS.get(agent_id) is conn:
                     AGENTS.pop(agent_id, None)
@@ -476,7 +476,7 @@ async def proxy_upload(agent_id: str = Form(...), parent: str = Form(...), files
 
 
 @app.get("/api/screen/frame", dependencies=[Depends(verify_auth)])
-async def proxy_screen_frame(agent_id: str, quality: int = 50, scale: float = 0.65):
+async def proxy_screen_frame(agent_id: str, quality: int = 48, scale: float = 0.65):
     agent = AGENTS.get(agent_id)
     if not agent:
         raise HTTPException(status_code=404, detail="Počítač není připojen.")
@@ -485,7 +485,7 @@ async def proxy_screen_frame(agent_id: str, quality: int = 50, scale: float = 0.
             agent_id,
             "screen_frame",
             {"quality": quality, "scale": scale},
-            timeout=15.0,
+            timeout=25.0,
             drop_on_timeout=False,
         )
     try:
@@ -1047,7 +1047,7 @@ HTML_PAGE = """<!DOCTYPE html>
       if (!currentAgent || fetchingFrame) return false;
       fetchingFrame = true;
       try {
-        const res = await fetch(`/api/screen/frame?agent_id=${encodeURIComponent(currentAgent)}&quality=50&scale=0.65&t=${Date.now()}`);
+        const res = await fetch(`/api/screen/frame?agent_id=${encodeURIComponent(currentAgent)}&quality=48&scale=0.65&t=${Date.now()}`);
         if (!res.ok) {
           const err = await res.json().catch(() => ({}));
           setStatus(err.detail || `Přenos snímku selhal (${res.status}).`, true);
