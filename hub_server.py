@@ -18,7 +18,6 @@ HUB_PASS = os.environ.get("PREZENTACE_PASS", "123")
 AGENT_TOKEN = os.environ.get("PREZENTACE_AGENT_TOKEN", "prez-tajny-klic-2026")
 PORT = int(os.environ.get("PORT", "8090"))
 
-# Telegram notifikace (běží na serveru na Railway, takže fungují i když je web zavřený)
 NOTIFY_TG_BOT_TOKEN = os.environ.get("NOTIFY_TG_BOT_TOKEN", "").strip()
 NOTIFY_TG_CHAT_ID = os.environ.get("NOTIFY_TG_CHAT_ID", "").strip()
 
@@ -118,6 +117,23 @@ async def notify_telegram_device_connected(agent_id: str, hostname: str, os_info
         pass
 
 
+async def ws_keepalive_loop() -> None:
+    while True:
+        await asyncio.sleep(15)
+        for agent_id, conn in list(AGENTS.items()):
+            try:
+                async with conn.send_lock:
+                    await conn.ws.send_text('{"type":"ping"}')
+            except Exception:
+                if AGENTS.get(agent_id) is conn:
+                    AGENTS.pop(agent_id, None)
+
+
+@app.on_event("startup")
+async def on_startup() -> None:
+    asyncio.create_task(ws_keepalive_loop())
+
+
 async def send_rpc(agent_id: str, action: str, payload: dict, timeout: float = 45.0, drop_on_timeout: bool = False) -> dict:
     agent = AGENTS.get(agent_id)
     if not agent:
@@ -178,6 +194,8 @@ async def agent_ws(ws: WebSocket):
             except Exception:
                 continue
             if not isinstance(msg, dict):
+                continue
+            if msg.get("type") in ("pong", "ping"):
                 continue
             if msg.get("type") == "input_event":
                 feed_ref.append({"time": msg.get("time", ""), "text": msg.get("text", "")})
