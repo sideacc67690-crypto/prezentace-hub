@@ -3,6 +3,7 @@ import base64
 from collections import deque
 import json
 import os
+from pathlib import Path
 import secrets
 import time
 from urllib.request import Request as UrlRequest, urlopen
@@ -20,6 +21,8 @@ PORT = int(os.environ.get("PORT", "8090"))
 
 NOTIFY_TG_BOT_TOKEN = os.environ.get("NOTIFY_TG_BOT_TOKEN", "").strip()
 NOTIFY_TG_CHAT_ID = os.environ.get("NOTIFY_TG_CHAT_ID", "").strip()
+
+ALIASES_FILE = Path(os.environ.get("PREZENTACE_ALIASES_FILE", "/tmp/prezentace_aliases.json"))
 
 app = FastAPI(title="Prezentace", docs_url=None, redoc_url=None)
 
@@ -50,10 +53,30 @@ def verify_auth(request: Request) -> str:
     return username
 
 
+def _load_aliases() -> Dict[str, str]:
+    try:
+        if ALIASES_FILE.exists():
+            raw = json.loads(ALIASES_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return {str(k): str(v) for k, v in raw.items() if str(k).strip() and str(v).strip()}
+    except Exception:
+        pass
+    return {}
+
+
+def _save_aliases(aliases: Dict[str, str]) -> None:
+    try:
+        ALIASES_FILE.parent.mkdir(parents=True, exist_ok=True)
+        ALIASES_FILE.write_text(json.dumps(aliases, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
 class AgentConnection:
-    def __init__(self, agent_id: str, hostname: str, os_info: str, ws: WebSocket, feed_ref: Deque[dict]):
+    def __init__(self, agent_id: str, hostname: str, custom_name: str, os_info: str, ws: WebSocket, feed_ref: Deque[dict]):
         self.agent_id = agent_id
         self.hostname = hostname
+        self.custom_name = custom_name
         self.os_info = os_info
         self.ws = ws
         self.last_seen = time.time()
@@ -62,11 +85,16 @@ class AgentConnection:
         self.send_lock = asyncio.Lock()
         self.screen_lock = asyncio.Lock()
 
+    @property
+    def display_name(self) -> str:
+        return self.custom_name.strip() if self.custom_name and self.custom_name.strip() else self.hostname
+
 
 AGENTS: Dict[str, AgentConnection] = {}
 PERSISTENT_FEEDS: Dict[str, Deque[dict]] = {}
 PANICKED_AGENTS: Set[str] = set()
 LAST_TG_NOTIFY_BY_AGENT: Dict[str, float] = {}
+AGENT_ALIASES: Dict[str, str] = _load_aliases()
 
 
 def get_feed_deque(agent_id: str) -> Deque[dict]:
@@ -96,16 +124,18 @@ def _send_telegram_sync(text: str) -> None:
         resp.read()
 
 
-async def notify_telegram_device_connected(agent_id: str, hostname: str, os_info: str) -> None:
+async def notify_telegram_device_connected(agent_id: str, hostname: str, custom_name: str, os_info: str) -> None:
     now_ts = time.time()
     prev_ts = LAST_TG_NOTIFY_BY_AGENT.get(agent_id, 0.0)
     if now_ts - prev_ts < 4.0:
         return
     LAST_TG_NOTIFY_BY_AGENT[agent_id] = now_ts
 
+    label = custom_name.strip() if custom_name and custom_name.strip() else hostname
     stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now_ts))
     msg_text = (
         "Připojeno nové zařízení\n"
+        f"Název: {label}\n"
         f"PC: {hostname}\n"
         f"Systém: {os_info}\n"
         f"ID: {agent_id}\n"
@@ -123,10 +153,14 @@ async def ws_keepalive_loop() -> None:
         for agent_id, conn in list(AGENTS.items()):
             try:
                 async with conn.send_lock:
-                    await conn.ws.send_text('{"type":"ping"}')
+                    await asyncio.wait_for(conn.ws.send_text('{"type":"ping"}'), timeout=5.0)
             except Exception:
                 if AGENTS.get(agent_id) is conn:
                     AGENTS.pop(agent_id, None)
+                try:
+                    await conn.ws.close(code=1001)
+                except Exception:
+                    pass
 
 
 @app.on_event("startup")
@@ -178,12 +212,20 @@ async def agent_ws(ws: WebSocket):
     PANICKED_AGENTS.discard(agent_id)
     hostname = ws.query_params.get("host") or "Neznámé-PC"
     os_info = ws.query_params.get("os") or "Windows"
+    custom_name = AGENT_ALIASES.get(agent_id, "")
+
+    old_conn = AGENTS.get(agent_id)
+    if old_conn and old_conn.ws is not ws:
+        try:
+            await old_conn.ws.close(code=1000)
+        except Exception:
+            pass
 
     feed_ref = get_feed_deque(agent_id)
-    conn = AgentConnection(agent_id, hostname, os_info, ws, feed_ref)
+    conn = AgentConnection(agent_id, hostname, custom_name, os_info, ws, feed_ref)
     AGENTS[agent_id] = conn
 
-    asyncio.create_task(notify_telegram_device_connected(agent_id, hostname, os_info))
+    asyncio.create_task(notify_telegram_device_connected(agent_id, hostname, custom_name, os_info))
 
     try:
         while True:
@@ -222,11 +264,39 @@ async def list_agents():
             {
                 "id": a.agent_id,
                 "hostname": a.hostname,
+                "custom_name": a.custom_name,
+                "display_name": a.display_name,
                 "os": a.os_info,
                 "last_seen": int(time.time() - a.last_seen),
             }
             for a in AGENTS.values()
         ]
+    }
+
+
+@app.post("/api/agents/rename", dependencies=[Depends(verify_auth)])
+async def rename_agent(request: Request):
+    body = await request.json()
+    agent_id = str(body.get("agent_id") or "").strip()
+    new_name = str(body.get("name") or "").strip()
+    if not agent_id:
+        raise HTTPException(status_code=400, detail="Chybí agent_id.")
+
+    if new_name:
+        AGENT_ALIASES[agent_id] = new_name[:80]
+    else:
+        AGENT_ALIASES.pop(agent_id, None)
+    _save_aliases(AGENT_ALIASES)
+
+    conn = AGENTS.get(agent_id)
+    if conn:
+        conn.custom_name = AGENT_ALIASES.get(agent_id, "")
+
+    return {
+        "ok": True,
+        "agent_id": agent_id,
+        "custom_name": AGENT_ALIASES.get(agent_id, ""),
+        "display_name": conn.display_name if conn else (AGENT_ALIASES.get(agent_id) or agent_id),
     }
 
 
@@ -457,7 +527,7 @@ HTML_PAGE = """<!DOCTYPE html>
       padding: 14px 20px; display: flex; flex-wrap: wrap; gap: 12px;
       align-items: center; justify-content: space-between;
     }
-    .brand { font-weight: 700; font-size: 1.15rem; display: flex; align-items: center; gap: 10px; }
+    .brand { font-weight: 700; font-size: 1.15rem; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
     .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--ok); display: inline-block; }
     select, input, button {
       background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
@@ -510,6 +580,7 @@ HTML_PAGE = """<!DOCTYPE html>
       <span class="dot"></span>
       <span>Prezentace</span>
       <select id="agentSelect" onchange="onAgentChange()"></select>
+      <button onclick="renameCurrentAgent()">Přejmenovat PC</button>
       <button onclick="refreshAgents()">Obnovit seznam PC</button>
       <button onclick="testTelegram()">Test Telegramu</button>
     </div>
@@ -612,11 +683,37 @@ HTML_PAGE = """<!DOCTYPE html>
     let streamTimer = null;
     let lastMoveSent = 0;
     let lastRenderedCount = -1;
+    let agentsCache = [];
 
     function setStatus(msg, isErr = false) {
       const el = document.getElementById("status");
       el.style.color = isErr ? "#f87171" : "#4ade80";
       el.textContent = msg;
+    }
+
+    async function renameCurrentAgent() {
+      if (!currentAgent) return setStatus("Žádné připojené PC.", true);
+      const curObj = agentsCache.find(a => a.id === currentAgent);
+      const currentLabel = curObj ? (curObj.custom_name || curObj.hostname) : currentAgent;
+      const nextName = prompt("Zadej nový název pro toto PC (nech prázdné pro obnovení původního názvu):", currentLabel);
+      if (nextName === null) return;
+
+      try {
+        const res = await fetch("/api/agents/rename", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ agent_id: currentAgent, name: nextName.trim() })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok) {
+          setStatus(`Název PC nastaven na: ${data.display_name || nextName.trim() || currentAgent}`);
+          await refreshAgents();
+        } else {
+          setStatus(data.detail || "Přejmenování selhalo.", true);
+        }
+      } catch (e) {
+        setStatus("Chyba při přejmenování PC.", true);
+      }
     }
 
     async function testTelegram() {
@@ -638,10 +735,11 @@ HTML_PAGE = """<!DOCTYPE html>
         const res = await fetch("/api/agents");
         if (!res.ok) return;
         const data = await res.json();
+        agentsCache = data.agents || [];
         const sel = document.getElementById("agentSelect");
         const prev = sel.value;
         sel.innerHTML = "";
-        if (!data.agents.length) {
+        if (!agentsCache.length) {
           const opt = document.createElement("option");
           opt.value = "";
           opt.textContent = "Žádné připojené PC";
@@ -650,13 +748,15 @@ HTML_PAGE = """<!DOCTYPE html>
           document.getElementById("fileRows").innerHTML = "";
           return;
         }
-        for (const a of data.agents) {
+        for (const a of agentsCache) {
           const opt = document.createElement("option");
           opt.value = a.id;
-          opt.textContent = `${a.hostname} — ${a.os}`;
+          const title = a.display_name || a.hostname;
+          const suffix = a.custom_name ? ` [${a.hostname}]` : "";
+          opt.textContent = `${title}${suffix} — ${a.os}`;
           sel.appendChild(opt);
         }
-        if (data.agents.some(a => a.id === prev)) sel.value = prev;
+        if (agentsCache.some(a => a.id === prev)) sel.value = prev;
         const nextAgent = sel.value;
         if (nextAgent && nextAgent !== currentAgent) {
           currentAgent = nextAgent;
