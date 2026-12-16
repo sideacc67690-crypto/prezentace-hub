@@ -16,7 +16,7 @@ from fastapi.responses import HTMLResponse, Response
 
 HUB_USER = os.environ.get("PREZENTACE_USER", "anonym")
 HUB_PASS = os.environ.get("PREZENTACE_PASS", "HovnoKleslo123!")
-DEVICE_KEY = os.environ.get("PREZENTACE_DEVICE_KEY", "BrgT1PobeJwUNw.W~DM?#24BMzPdLdCd")
+DEVICE_KEY = os.environ.get("PREZENTACE_DEVICE_KEY", "QVSS2oHpVaSDzKyTrt9otU2xTfXXJ2fN")
 AGENT_TOKEN = os.environ.get("PREZENTACE_AGENT_TOKEN", "prez-tajny-klic-2026")
 PORT = int(os.environ.get("PORT", "8090"))
 
