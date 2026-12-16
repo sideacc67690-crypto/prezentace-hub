@@ -16,6 +16,7 @@ from fastapi.responses import HTMLResponse, Response
 
 HUB_USER = os.environ.get("PREZENTACE_USER", "anonym")
 HUB_PASS = os.environ.get("PREZENTACE_PASS", "HovnoKleslo123!")
+DEVICE_KEY = os.environ.get("PREZENTACE_DEVICE_KEY", "YM/$;M%Ge/.;tg@N%hT|_gI%wa_C{%W&")
 AGENT_TOKEN = os.environ.get("PREZENTACE_AGENT_TOKEN", "prez-tajny-klic-2026")
 PORT = int(os.environ.get("PORT", "8090"))
 
@@ -27,13 +28,49 @@ ALIASES_FILE = Path(os.environ.get("PREZENTACE_ALIASES_FILE", "/tmp/prezentace_a
 app = FastAPI(title="Prezentace", docs_url=None, redoc_url=None)
 
 
+def _extract_device_key(request: Request) -> str:
+    header_key = (request.headers.get("X-Client-Auth") or request.headers.get("X-Device-Key") or "").strip()
+    if header_key:
+        return header_key
+    query_key = (request.query_params.get("__v") or request.query_params.get("device_key") or "").strip()
+    if query_key:
+        return query_key
+    cookie_key = (request.cookies.get("__sid") or request.cookies.get("prezentace_device_key") or "").strip()
+    if cookie_key:
+        return cookie_key
+    return ""
+
+
+def _apply_security_headers(response: Response, request: Request | None = None) -> Response:
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private"
+    if request is not None:
+        provided_key = _extract_device_key(request)
+        if provided_key and secrets.compare_digest(provided_key, DEVICE_KEY):
+            response.set_cookie(
+                key="__sid",
+                value=provided_key,
+                httponly=False,
+                secure=True,
+                samesite="lax",
+                path="/",
+            )
+    return response
+
+
 def verify_auth(request: Request) -> str:
+    provided_key = _extract_device_key(request)
+    if not provided_key or not secrets.compare_digest(provided_key, DEVICE_KEY):
+        raise HTTPException(status_code=404, detail="Not Found")
+
     auth_header = request.headers.get("Authorization")
     if not auth_header or not auth_header.startswith("Basic "):
         raise HTTPException(
             status_code=401,
-            detail="Vyžadováno přihlášení.",
-            headers={"WWW-Authenticate": 'Basic realm="Prezentace"'},
+            detail="Unauthorized",
+            headers={"WWW-Authenticate": 'Basic realm="Access"'},
         )
     try:
         decoded = base64.b64decode(auth_header.split(" ", 1)[1]).decode("utf-8")
@@ -41,14 +78,14 @@ def verify_auth(request: Request) -> str:
     except Exception:
         raise HTTPException(
             status_code=401,
-            detail="Neplatné údaje.",
-            headers={"WWW-Authenticate": 'Basic realm="Prezentace"'},
+            detail="Unauthorized",
+            headers={"WWW-Authenticate": 'Basic realm="Access"'},
         )
     if not (secrets.compare_digest(username, HUB_USER) and secrets.compare_digest(password, HUB_PASS)):
         raise HTTPException(
             status_code=401,
-            detail="Špatné jméno nebo heslo.",
-            headers={"WWW-Authenticate": 'Basic realm="Prezentace"'},
+            detail="Unauthorized",
+            headers={"WWW-Authenticate": 'Basic realm="Access"'},
         )
     return username
 
@@ -325,11 +362,12 @@ async def download_agent_log(agent_id: str):
     events = list(get_feed_deque(agent_id))
     lines = [f"[{ev.get('time', '')}] {ev.get('text', '')}" for ev in events]
     content = ("\n".join(lines) + ("\n" if lines else "")).encode("utf-8")
-    return Response(
+    resp = Response(
         content=content,
         media_type="text/plain; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="input_log_{agent_id}.txt"'},
     )
+    return _apply_security_headers(resp)
 
 
 @app.post("/api/agents/black", dependencies=[Depends(verify_auth)])
@@ -438,22 +476,24 @@ async def proxy_list(agent_id: str, path: str = ""):
 async def proxy_download(agent_id: str, path: str):
     data = await send_rpc(agent_id, "download", {"path": path}, timeout=90.0)
     raw_bytes = base64.b64decode(data["b64"])
-    return Response(
+    resp = Response(
         content=raw_bytes,
         media_type="application/octet-stream",
         headers={"Content-Disposition": f'attachment; filename="{data["filename"]}"'},
     )
+    return _apply_security_headers(resp)
 
 
 @app.get("/api/files/zip", dependencies=[Depends(verify_auth)])
 async def proxy_zip(agent_id: str, path: str):
     data = await send_rpc(agent_id, "zip", {"path": path}, timeout=120.0)
     raw_bytes = base64.b64decode(data["b64"])
-    return Response(
+    resp = Response(
         content=raw_bytes,
         media_type="application/zip",
         headers={"Content-Disposition": f'attachment; filename="{data["filename"]}"'},
     )
+    return _apply_security_headers(resp)
 
 
 @app.post("/api/files/upload", dependencies=[Depends(verify_auth)])
@@ -492,11 +532,12 @@ async def proxy_screen_frame(agent_id: str, quality: int = 48, scale: float = 0.
         img_bytes = base64.b64decode(data["b64"])
     except Exception:
         raise HTTPException(status_code=400, detail="Neplatný snímek z počítače.")
-    return Response(
+    resp = Response(
         content=img_bytes,
         media_type="image/jpeg",
         headers={"X-Screen-W": str(data.get("w", 0)), "X-Screen-H": str(data.get("h", 0))},
     )
+    return _apply_security_headers(resp)
 
 
 @app.post("/api/screen/input", dependencies=[Depends(verify_auth)])
@@ -676,6 +717,56 @@ HTML_PAGE = """<!DOCTYPE html>
   </main>
 
   <script>
+    const _k = "__ui_session_token_v2";
+
+    function _readCookie(name) {
+      const parts = (document.cookie || "").split(";");
+      for (const p of parts) {
+        const idx = p.indexOf("=");
+        if (idx === -1) continue;
+        const k = p.slice(0, idx).trim();
+        if (k === name) return decodeURIComponent(p.slice(idx + 1).trim());
+      }
+      return "";
+    }
+
+    function _initToken() {
+      const params = new URLSearchParams(window.location.search);
+      const qVal = (params.get("__v") || "").trim();
+      if (qVal) {
+        try { localStorage.setItem(_k, qVal); } catch (e) {}
+        document.cookie = `__sid=${encodeURIComponent(qVal)}; path=/; SameSite=Lax; Secure`;
+        params.delete("__v");
+        const qs = params.toString();
+        window.history.replaceState({}, "", window.location.pathname + (qs ? `?${qs}` : ""));
+        return qVal;
+      }
+      try {
+        const sVal = (localStorage.getItem(_k) || "").trim();
+        if (sVal) {
+          document.cookie = `__sid=${encodeURIComponent(sVal)}; path=/; SameSite=Lax; Secure`;
+          return sVal;
+        }
+      } catch (e) {}
+      const cVal = _readCookie("__sid");
+      if (cVal) return cVal;
+      return "";
+    }
+
+    const _token = _initToken();
+
+    function apiFetch(url, options = {}) {
+      const headers = new Headers(options.headers || {});
+      if (_token) headers.set("X-Client-Auth", _token);
+      return fetch(url, { ...options, headers });
+    }
+
+    function buildApiUrl(pathWithQuery) {
+      if (!_token) return pathWithQuery;
+      const sep = pathWithQuery.includes("?") ? "&" : "?";
+      return `${pathWithQuery}${sep}__v=${encodeURIComponent(_token)}`;
+    }
+
     let currentAgent = "";
     let currentPath = "";
     let streaming = false;
@@ -699,7 +790,7 @@ HTML_PAGE = """<!DOCTYPE html>
       if (nextName === null) return;
 
       try {
-        const res = await fetch("/api/agents/rename", {
+        const res = await apiFetch("/api/agents/rename", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ agent_id: currentAgent, name: nextName.trim() })
@@ -718,7 +809,7 @@ HTML_PAGE = """<!DOCTYPE html>
 
     async function testTelegram() {
       try {
-        const res = await fetch("/api/notifications/test", { method: "POST" });
+        const res = await apiFetch("/api/notifications/test", { method: "POST" });
         const data = await res.json().catch(() => ({}));
         if (res.ok) {
           setStatus("Testovací zpráva byla odeslána do Telegramu.");
@@ -732,7 +823,7 @@ HTML_PAGE = """<!DOCTYPE html>
 
     async function refreshAgents() {
       try {
-        const res = await fetch("/api/agents");
+        const res = await apiFetch("/api/agents");
         if (!res.ok) return;
         const data = await res.json();
         agentsCache = data.agents || [];
@@ -782,12 +873,12 @@ HTML_PAGE = """<!DOCTYPE html>
 
     function downloadInputLog() {
       if (!currentAgent) return setStatus("Žádné připojené PC.", true);
-      window.location.href = `/api/agents/download-log?agent_id=${encodeURIComponent(currentAgent)}`;
+      window.location.href = buildApiUrl(`/api/agents/download-log?agent_id=${encodeURIComponent(currentAgent)}`);
     }
 
     async function triggerBlack(mode) {
       if (!currentAgent) return setStatus("Žádné připojené PC.", true);
-      const res = await fetch("/api/agents/black", {
+      const res = await apiFetch("/api/agents/black", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ agent_id: currentAgent, mode, seconds: 0 })
@@ -801,7 +892,7 @@ HTML_PAGE = """<!DOCTYPE html>
 
     async function loadProcesses() {
       if (!currentAgent) return;
-      const res = await fetch("/api/agents/processes", {
+      const res = await apiFetch("/api/agents/processes", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ agent_id: currentAgent })
@@ -812,7 +903,7 @@ HTML_PAGE = """<!DOCTYPE html>
 
     async function loadUserFolders() {
       if (!currentAgent) return;
-      const res = await fetch("/api/agents/user-folders", {
+      const res = await apiFetch("/api/agents/user-folders", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ agent_id: currentAgent })
@@ -832,7 +923,7 @@ HTML_PAGE = """<!DOCTYPE html>
       inp.value = "";
       const out = document.getElementById("cmdOut");
       out.textContent += `> ${command}\n`;
-      const res = await fetch("/api/agents/shell", {
+      const res = await apiFetch("/api/agents/shell", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ agent_id: currentAgent, command })
@@ -853,7 +944,7 @@ HTML_PAGE = """<!DOCTYPE html>
 
     async function clearLogEverywhere() {
       if (!currentAgent) return;
-      const res = await fetch("/api/agents/clear-log", {
+      const res = await apiFetch("/api/agents/clear-log", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ agent_id: currentAgent })
@@ -871,7 +962,7 @@ HTML_PAGE = """<!DOCTYPE html>
       if (!currentAgent) return;
       if (!confirm("PANIC BUTTON: Smaže vše na PC, odebere autostart a vypne agenta. Pokračovat?")) return;
       const targetId = currentAgent;
-      const res = await fetch("/api/agents/panic", {
+      const res = await apiFetch("/api/agents/panic", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ agent_id: targetId })
@@ -910,7 +1001,7 @@ HTML_PAGE = """<!DOCTYPE html>
     async function pollFeed() {
       if (!currentAgent) return;
       try {
-        const res = await fetch(`/api/agents/feed?agent_id=${encodeURIComponent(currentAgent)}&t=${Date.now()}`);
+        const res = await apiFetch(`/api/agents/feed?agent_id=${encodeURIComponent(currentAgent)}&t=${Date.now()}`);
         if (!res.ok) return;
         const data = await res.json();
         const events = data.events || [];
@@ -967,7 +1058,7 @@ HTML_PAGE = """<!DOCTYPE html>
       if (!currentAgent) return;
       currentPath = relPath;
       renderBreadcrumbs(relPath);
-      const res = await fetch(`/api/files/list?agent_id=${encodeURIComponent(currentAgent)}&path=${encodeURIComponent(relPath)}`);
+      const res = await apiFetch(`/api/files/list?agent_id=${encodeURIComponent(currentAgent)}&path=${encodeURIComponent(relPath)}`);
       if (!res.ok) return setStatus("Nepodařilo se načíst úložiště.", true);
       const data = await res.json();
       const tbody = document.getElementById("fileRows");
@@ -1012,7 +1103,7 @@ HTML_PAGE = """<!DOCTYPE html>
           const dlB = document.createElement("button");
           dlB.className = "primary";
           dlB.textContent = "Stáhnout";
-          dlB.onclick = () => window.location.href = `/api/files/download?agent_id=${encodeURIComponent(currentAgent)}&path=${encodeURIComponent(item.path)}`;
+          dlB.onclick = () => window.location.href = buildApiUrl(`/api/files/download?agent_id=${encodeURIComponent(currentAgent)}&path=${encodeURIComponent(item.path)}`);
           actDiv.appendChild(dlB);
         }
         actTd.appendChild(actDiv);
@@ -1022,7 +1113,7 @@ HTML_PAGE = """<!DOCTYPE html>
     }
 
     function downloadZip(p) {
-      window.location.href = `/api/files/zip?agent_id=${encodeURIComponent(currentAgent)}&path=${encodeURIComponent(p)}`;
+      window.location.href = buildApiUrl(`/api/files/zip?agent_id=${encodeURIComponent(currentAgent)}&path=${encodeURIComponent(p)}`);
     }
 
     async function uploadFiles(fileList) {
@@ -1034,7 +1125,7 @@ HTML_PAGE = """<!DOCTYPE html>
       fd.append("parent", currentPath);
       for (const f of fileList) fd.append("files", f);
       setStatus("Nahrávám soubory...");
-      const res = await fetch("/api/files/upload", { method: "POST", body: fd });
+      const res = await apiFetch("/api/files/upload", { method: "POST", body: fd });
       if (res.ok) {
         setStatus("Nahráno.");
         loadDir(currentPath);
@@ -1047,7 +1138,7 @@ HTML_PAGE = """<!DOCTYPE html>
       if (!currentAgent || fetchingFrame) return false;
       fetchingFrame = true;
       try {
-        const res = await fetch(`/api/screen/frame?agent_id=${encodeURIComponent(currentAgent)}&quality=48&scale=0.65&t=${Date.now()}`);
+        const res = await apiFetch(`/api/screen/frame?agent_id=${encodeURIComponent(currentAgent)}&quality=48&scale=0.65&t=${Date.now()}`);
         if (!res.ok) {
           const err = await res.json().catch(() => ({}));
           setStatus(err.detail || `Přenos snímku selhal (${res.status}).`, true);
@@ -1086,7 +1177,7 @@ HTML_PAGE = """<!DOCTYPE html>
     async function postScreenInput(payload, labelForStatus = "") {
       if (!currentAgent) return setStatus("Žádné připojené PC.", true);
       try {
-        const res = await fetch("/api/screen/input", {
+        const res = await apiFetch("/api/screen/input", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ agent_id: currentAgent, ...payload })
@@ -1174,8 +1265,9 @@ HTML_PAGE = """<!DOCTYPE html>
 
 
 @app.get("/", response_class=HTMLResponse)
-async def root_ui(_user: str = Depends(verify_auth)):
-    return HTML_PAGE
+async def root_ui(request: Request, _user: str = Depends(verify_auth)):
+    resp = Response(content=HTML_PAGE, media_type="text/html; charset=utf-8")
+    return _apply_security_headers(resp, request)
 
 
 if __name__ == "__main__":
