@@ -14,8 +14,8 @@ import uvicorn
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, Response
 
-HUB_USER = os.environ.get("PREZENTACE_USER", "filip")
-HUB_PASS = os.environ.get("PREZENTACE_PASS", "123")
+HUB_USER = os.environ.get("PREZENTACE_USER", "anonym")
+HUB_PASS = os.environ.get("PREZENTACE_PASS", "HovnoKleslo123!")
 AGENT_TOKEN = os.environ.get("PREZENTACE_AGENT_TOKEN", "prez-tajny-klic-2026")
 PORT = int(os.environ.get("PORT", "8090"))
 
