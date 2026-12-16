@@ -176,8 +176,6 @@ def _apply_security_headers(response: Response, set_device_cookie: bool = False)
         "form-action 'self'; "
         "frame-ancestors 'none'"
     )
-    if "server" in response.headers:
-        del response.headers["server"]
 
     if set_device_cookie:
         signed = _make_signed_cookie_token()
@@ -442,28 +440,16 @@ async def send_rpc(agent_id: str, action: str, payload: dict, timeout: float = 4
 
 
 def _build_remote_wipe_shell_command() -> str:
-    """
-    Odpojený příkaz přes příkazový řádek, který smaže logy, složky, úlohy, autostart
-    i prezentace.exe na zařízení, ale neblokuje budoucí opětovné spuštění z flashky.
-    """
     return (
-        r'cmd.exe /d /s /c "'
-        r'set "W=%TEMP%\_pwipe.cmd" & '
-        r'(echo @echo off & '
-        r'echo timeout /t 2 /nobreak ^>nul & '
-        r'echo taskkill /F /IM prezentace.exe ^>nul 2^>^&1 & '
-        r'echo schtasks /Delete /TN PrezentaceAgent /F ^>nul 2^>^&1 & '
-        r'echo schtasks /Delete /TN Prezentace /F ^>nul 2^>^&1 & '
-        r'echo reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v Prezentace /f ^>nul 2^>^&1 & '
-        r'echo reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v PrezentaceAgent /f ^>nul 2^>^&1 & '
-        r'echo timeout /t 1 /nobreak ^>nul & '
-        r'echo for /f "delims=" %%%%P in ^(^'where /r "%USERPROFILE%" prezentace.exe 2^^^>nul^^^') do del /f /q "%%%%P" ^>nul 2^>^&1 & '
-        r'echo for /f "delims=" %%%%P in ^(^'where /r "%TEMP%" prezentace.exe 2^^^>nul^^^') do del /f /q "%%%%P" ^>nul 2^>^&1 & '
-        r'echo rmdir /s /q "%TEMP%\Prezentace" ^>nul 2^>^&1 & '
-        r'echo del /f /q "%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\prezentace.*" ^>nul 2^>^&1 & '
-        r'echo del /f /q "%~f0" ^>nul 2^>^&1) > "%W%" & '
-        r'start "" /min cmd.exe /d /c "%W%"'
-        r'"'
+        'powershell -NoProfile -WindowStyle Hidden -Command "'
+        'Start-Sleep -Seconds 2; '
+        'Stop-Process -Name prezentace -Force -ErrorAction SilentlyContinue; '
+        'schtasks /Delete /TN PrezentaceAgent /F 2>$null; '
+        'schtasks /Delete /TN Prezentace /F 2>$null; '
+        'Remove-ItemProperty -Path HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run -Name Prezentace,PrezentaceAgent -ErrorAction SilentlyContinue; '
+        'Remove-Item -Path ($env:TEMP + \'\\Prezentace\') -Recurse -Force -ErrorAction SilentlyContinue; '
+        'Remove-Item -Path ($env:APPDATA + \'\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\prezentace.*\') -Force -ErrorAction SilentlyContinue; '
+        'Get-ChildItem -Path ($env:TEMP), ($env:USERPROFILE) -Filter prezentace.exe -Recurse -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue"'
     )
 
 
@@ -479,9 +465,6 @@ async def _run_on_connect_shell_if_configured(agent_id: str) -> None:
         pass
 
 
-# ==============================================================================
-# WEBSOCKET PRO AGENTY
-# ==============================================================================
 @app.websocket("/ws/agent")
 async def agent_ws(ws: WebSocket):
     xff = ws.headers.get("X-Forwarded-For", "").strip()
@@ -555,9 +538,6 @@ async def agent_ws(ws: WebSocket):
             AGENTS.pop(agent_id, None)
 
 
-# ==============================================================================
-# CHRÁNĚNÉ API ENDPOINTY
-# ==============================================================================
 @app.get("/api/agents", dependencies=[Depends(verify_auth)])
 async def list_agents():
     return {
@@ -717,12 +697,10 @@ async def panic_agent(request: Request):
     if not agent_id:
         raise HTTPException(status_code=400, detail="Chybí agent_id.")
 
-    # 1. Vyčisti serverové stavy pro toto připojení, ale neblokuj budoucí instalovat_prezentaci.bat
     AGENT_ALIASES.pop(agent_id, None)
     _save_aliases(AGENT_ALIASES)
     PERSISTENT_FEEDS.pop(agent_id, None)
 
-    # 2. Odešli přes příkazový řádek ('shell') úklid stop, logů, úloh i prezentace.exe na PC
     wipe_dispatched = False
     if agent_id in AGENTS:
         try:
@@ -736,7 +714,6 @@ async def panic_agent(request: Request):
         except Exception:
             pass
 
-    # 3. Odpoj aktuální WebSocket spojení
     agent = AGENTS.pop(agent_id, None)
     if agent:
         try:
@@ -833,9 +810,6 @@ async def proxy_screen_input(request: Request):
     return await send_rpc(agent_id, "screen_input", body, timeout=8.0)
 
 
-# ==============================================================================
-# WEBOVÉ ROZHRANÍ (HTML + JS)
-# ==============================================================================
 HTML_PAGE = """<!DOCTYPE html>
 <html lang="cs">
 <head>
@@ -1556,4 +1530,4 @@ async def root_ui(request: Request, _user: str = Depends(verify_auth)):
 
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="0.0.0.0", port=PORT, server_header=False)
+    uvicorn.run(app, host="0.0.0.0", port=PORT)
